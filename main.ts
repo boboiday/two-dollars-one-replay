@@ -1,329 +1,507 @@
-// Two Dollars, One Replay — second-wave dip bot (paper trading, pump.fun replay).
-//
-// Strategy: buy the second wave, not the first spike. For each new coin we watch
-// its price path from creation: a first push (+25%), then a pullback (-12% from
-// the peak), then renewed buying (+8% off the trough) is the entry signal. Size is
-// small and fixed (0.05 SOL), exits are fast (take-profit +25%, stop-loss -15%,
-// trailing exit, max hold 3000 slots), and positions rotate across distinct coins
-// so the 20-coin round-trip bar is met. At most 5 positions open at once.
-//
-// Determinism: every decision is a pure function of the messages received and the
-// hello seed (which this bot does not even need). No clock, no environment reads,
-// no unseeded randomness. Candidate lists are always scanned in a fixed order with
-// a total tie-break (strength desc, mint asc). Diagnostics go to stderr only;
-// stdout carries replies only.
-
 import { runBot, LAMPORTS_PER_SOL } from "./vendor/makefun-bot.ts";
 
-const SOL_LAMPORTS = BigInt(LAMPORTS_PER_SOL);
+// Two Dollars, One Replay — pullback + new-high momentum bot, version 2.
+//
+// The version 1 flaw was buying an 8% bounce off the pullback trough. On
+// pump.fun that bounce is usually a dead-cat bounce: the coin keeps falling.
+// Version 2 never buys a bounce. It waits for a genuine second leg: the
+// recovery must break ABOVE the first push peak (a new high), and the
+// recovery itself must be buy-dominated (more SOL bought than sold, and more
+// buy observations than sell observations). Losers are cut at -8%, winners
+// banked at +18%, a trailing exit arms at +10% and fires on a 6% give-back
+// from the post-entry peak, and no position is held longer than 1500 slots.
+//
+// Price feed: the harness marks give the latest reserves for each curve
+// (state.curves). Raw batch events are also parsed tolerantly as a second
+// channel, so trade flow is visible even for mints with no mark yet. Flow
+// is inferred from reserve changes: SOL reserves rising means net buying,
+// SOL reserves falling means net selling.
+//
+// Determinism: every decision is a pure function of the hello seed and the
+// batches received. Candidates are considered in a fixed order (dominance
+// score descending, mint ascending). No clock, no environment, no unseeded
+// randomness. Standard library only.
 
-// ---- Tuned parameters ----
-const BUY_LAMPORTS = 50_000_000n; // 0.05 SOL per entry
-const MIN_BUY_LAMPORTS = 10_000_000n; // 0.01 SOL — minimum counting round trip
-const CASH_RESERVE_LAMPORTS = 300_000_000n; // 0.30 SOL kept back for exit fees
+const SOL = LAMPORTS_PER_SOL;
+
+const BUY_LAMPORTS = 50_000_000n;
+const MIN_BUY_LAMPORTS = 10_000_000n;
+const CASH_RESERVE_LAMPORTS = 300_000_000n;
+const MAX_POSITIONS = 5;
 const MAX_BUYS_PER_REPLY = 2;
-const MAX_HOLD_SLOTS = 3000; // ~20 min at ~0.4 s/slot
-const MAX_CANDIDATE_AGE_SLOTS = 6000; // entry only on coins younger than this
-const STALE_SLOTS = 3000; // drop quiet candidates after this long without a trade
-const MIN_TRADES = 5; // activity floor before entry
-const PUSH_RATIO = 1.25; // first push: +25% over the creation price
-const PULLBACK_RATIO = 0.88; // pullback: -12% from the peak
-const RECOVERY_RATIO = 1.08; // renewed buying: +8% over the trough
-const MAX_CHASE_RATIO = 1.3; // never chase a recovery already +30% over the trough
-const TAKE_PROFIT_RATIO = 1.25; // exit: +25% over the entry price
-const STOP_LOSS_RATIO = 0.85; // exit: -15% under the entry price
-const TRAIL_TRIGGER_RATIO = 1.15; // trailing exit arms at +15%
-const TRAIL_DROP_RATIO = 0.92; // ...and fires on an 8% fall from the post-entry peak
-const SLIPPAGE_BUY_BPS = 200;
-const SLIPPAGE_SELL_BPS = 300;
-const MAX_OPEN_POSITIONS = 5;
+const MAX_ORDERS_PER_REPLY = 16;
+const SLIPPAGE_BPS = 300;
 
-type Track = {
+const PULLBACK_DROP = 0.12;
+const MIN_TRADES = 8;
+const MAX_COIN_AGE_SLOTS = 4000;
+const MIN_REAL_SOL_LAMPORTS = 2_000_000_000n;
+const MAX_IDLE_SLOTS = 300;
+const BUY_DOMINANCE_RATIO = 1.5;
+const TAKE_PROFIT = 0.18;
+const STOP_LOSS = 0.08;
+const TRAIL_ARM = 0.1;
+const TRAIL_FALL = 0.06;
+const MAX_HOLD_SLOTS = 1500;
+
+type CurveState = {
   mint: string;
-  createdSlot: number;
-  startPrice: number;
+  created_slot: number | null;
+  virtual_token_reserves: bigint;
+  virtual_quote_reserves: bigint;
+  real_token_reserves: bigint;
+  real_quote_reserves: bigint;
+  reserves_slot: number | null;
+  trades: number;
+  complete: boolean;
+};
+
+type PositionState = {
+  token_amount: bigint;
+  cost_lamports: bigint;
+};
+
+type PendingState = {
+  order: { side: string; mint: string };
+  seq: number;
+  decided_slot: number;
+};
+
+type BotStateView = {
+  hello: { seed?: unknown };
+  seq: number;
+  slot: number;
+  cash: bigint;
+  positions: Map<string, PositionState>;
+  curves: Map<string, CurveState>;
+  pending: Map<string, PendingState>;
+  clientId: () => string;
+  txFeeLamports: () => bigint;
+  freeCashLamports: () => bigint;
+  committedPositionCount: () => number;
+  maxBuyLamports: (mint: string) => bigint;
+};
+
+type BatchView = {
+  seq: number;
+  slot: number;
+  events: unknown[];
+  marks: unknown[];
+  fills: unknown[];
+  account: unknown;
+};
+
+type OrderOut = {
+  side: "buy" | "sell";
+  mint: string;
+  quote_lamports?: string;
+  token_amount?: string;
+  max_slippage_bps: number;
+  client_id: string;
+};
+
+type MintTrack = {
+  firstSlot: number;
+  lastTradeSlot: number;
+  lastRealSol: bigint;
+  trades: number;
+  lastVq: bigint;
+  lastVt: bigint;
   peak: number;
   trough: number;
-  phase: number; // 0 watching the push, 1 pushed watching the pullback, 2 pulled back watching the recovery
-  trades: number;
-  lastTradeSlot: number;
-  lastPrice: number;
+  pulledBack: boolean;
+  buySol: number;
+  sellSol: number;
+  buyTrades: number;
+  sellTrades: number;
 };
 
-type Entry = {
-  mint: string;
+type OpenPosition = {
   entryPrice: number;
   entrySlot: number;
-  peak: number;
+  peakPrice: number;
 };
 
-const tracks = new Map<string, Track>();
-const entries = new Map<string, Entry>();
-const ordered = new Set<string>(); // mints with a buy order placed, fill not yet seen
-const traded = new Set<string>(); // mints already bought once (keeps round trips distinct)
-let readyCount = 0; // tracks currently in phase 2 (cheap guard for the candidate scan)
-let roundTrips = 0;
+const tracks = new Map<string, MintTrack>();
+const open = new Map<string, OpenPosition>();
+const finished = new Set<string>();
+let helloSeed = "";
 
-function toBig(v: unknown): bigint {
-  try {
-    if (v === null || v === undefined) return 0n;
-    return BigInt(v as string | number | bigint);
-  } catch {
-    return 0n;
+function priceOf(vq: bigint, vt: bigint): number {
+  if (vq <= 0n || vt <= 0n) return 0;
+  return Number(vq) / Number(vt);
+}
+
+function asBigInt(v: unknown): bigint | null {
+  if (typeof v === "bigint") return v;
+  if (typeof v === "number" && Number.isFinite(v)) return BigInt(Math.trunc(v));
+  if (typeof v === "string" && /^-?\d+$/.test(v.trim())) {
+    try {
+      return BigInt(v.trim());
+    } catch {
+      return null;
+    }
   }
+  return null;
 }
 
-// Price of one token in SOL, from virtual reserves: quote / token.
-function priceOf(virtualQuote: bigint, virtualToken: bigint): number {
-  if (virtualQuote <= 0n || virtualToken <= 0n) return 0;
-  return Number(virtualQuote) / Number(virtualToken);
+function pickField(obj: Record<string, unknown>, keys: string[]): unknown {
+  for (const key of keys) {
+    const v = obj[key];
+    if (v !== undefined && v !== null) return v;
+  }
+  return undefined;
 }
 
-function curvePrice(curve: any): number {
-  if (!curve) return 0;
-  return priceOf(toBig(curve.virtual_quote_reserves), toBig(curve.virtual_token_reserves));
-}
-
-function removeTrack(mint: string): void {
-  const t = tracks.get(mint);
-  if (t && t.phase === 2) readyCount -= 1;
-  tracks.delete(mint);
-}
-
-// Feed one price observation into the per-mint phase machine.
-function sample(mint: string, slot: number, price: number, isTrade: boolean): void {
-  if (price <= 0) return;
-  if (traded.has(mint)) return; // already round-tripped: never track it again
+function trackFor(mint: string, slot: number): MintTrack {
   let t = tracks.get(mint);
   if (!t) {
     t = {
-      mint,
-      createdSlot: slot,
-      startPrice: price,
-      peak: price,
-      trough: price,
-      phase: 0,
-      trades: 0,
+      firstSlot: slot,
       lastTradeSlot: slot,
-      lastPrice: price,
+      lastRealSol: 0n,
+      trades: 0,
+      lastVq: 0n,
+      lastVt: 0n,
+      peak: 0,
+      trough: 0,
+      pulledBack: false,
+      buySol: 0,
+      sellSol: 0,
+      buyTrades: 0,
+      sellTrades: 0,
     };
     tracks.set(mint, t);
   }
-  t.lastPrice = price;
-  t.lastTradeSlot = slot;
-  if (isTrade) t.trades += 1;
-  if (price > t.peak) t.peak = price;
-  if (t.phase === 0) {
-    if (price >= t.startPrice * PUSH_RATIO) {
-      t.phase = 1;
-      t.trough = t.peak;
-    }
-  } else if (t.phase === 1) {
-    if (price < t.trough) t.trough = price;
-    if (price <= t.peak * PULLBACK_RATIO) {
-      t.phase = 2;
-      readyCount += 1;
-    }
-  } else if (t.phase === 2) {
-    if (price < t.trough) t.trough = price;
-  }
+  return t;
 }
 
-function onBatch(state: any, batch: any): any[] {
-  const slot = typeof state.slot === "number" ? state.slot : 0;
-  const orders: any[] = [];
+function resetRecovery(t: MintTrack): void {
+  t.buySol = 0;
+  t.sellSol = 0;
+  t.buyTrades = 0;
+  t.sellTrades = 0;
+}
 
-  // 1. Ingest this slot's chain events and marks into the phase machine.
+function observe(
+  mint: string,
+  slot: number,
+  vq: bigint,
+  vt: bigint,
+  rq: bigint,
+): { price: number; isNewHigh: boolean } {
+  const t = trackFor(mint, slot);
+  const price = priceOf(vq, vt);
+  let isNewHigh = false;
+  if (price <= 0) return { price, isNewHigh };
+  if (rq > 0n) t.lastRealSol = rq;
+  if (t.lastVq > 0n && t.lastVt > 0n && (vq !== t.lastVq || vt !== t.lastVt)) {
+    t.lastTradeSlot = slot;
+    t.trades += 1;
+    if (t.pulledBack) {
+      if (vq > t.lastVq) {
+        t.buySol += Number(vq - t.lastVq) / Number(SOL);
+        t.buyTrades += 1;
+      } else if (vq < t.lastVq) {
+        t.sellSol += Number(t.lastVq - vq) / Number(SOL);
+        t.sellTrades += 1;
+      }
+    }
+  }
+  t.lastVq = vq;
+  t.lastVt = vt;
+  if (t.peak <= 0) {
+    t.peak = price;
+    return { price, isNewHigh };
+  }
+  if (t.pulledBack && price > t.peak) {
+    isNewHigh = true;
+  } else if (price > t.peak) {
+    t.peak = price;
+    t.pulledBack = false;
+    t.trough = 0;
+    resetRecovery(t);
+  } else if (!t.pulledBack && price <= t.peak * (1 - PULLBACK_DROP)) {
+    t.pulledBack = true;
+    t.trough = price;
+    resetRecovery(t);
+  } else if (t.pulledBack && price < t.trough) {
+    t.trough = price;
+    resetRecovery(t);
+  }
+  return { price, isNewHigh };
+}
+
+function readReserves(src: Record<string, unknown>): {
+  vq: bigint | null;
+  vt: bigint | null;
+  rq: bigint | null;
+  rt: bigint | null;
+} {
+  const sources: Record<string, unknown>[] = [src];
+  for (const key of ["data", "reserves", "curve", "post", "state"]) {
+    const v = src[key];
+    if (v && typeof v === "object") sources.push(v as Record<string, unknown>);
+  }
+  const find = (keys: string[]): bigint | null => {
+    for (const obj of sources) {
+      const b = asBigInt(pickField(obj, keys));
+      if (b !== null) return b;
+    }
+    return null;
+  };
+  return {
+    vq: find([
+      "virtual_quote_reserves",
+      "virtualQuoteReserves",
+      "virtual_sol_reserves",
+      "virtualSolReserves",
+      "post_virtual_quote_reserves",
+      "post_virtual_sol_reserves",
+    ]),
+    vt: find(["virtual_token_reserves", "virtualTokenReserves", "post_virtual_token_reserves"]),
+    rq: find([
+      "real_quote_reserves",
+      "realQuoteReserves",
+      "real_sol_reserves",
+      "realSolReserves",
+      "post_real_quote_reserves",
+      "post_real_sol_reserves",
+    ]),
+    rt: find(["real_token_reserves", "realTokenReserves", "post_real_token_reserves"]),
+  };
+}
+
+type ParsedEvent = {
+  mint: string;
+  kind: "create" | "trade" | "complete" | "other";
+  isBuy: boolean | null;
+  solLamports: bigint | null;
+  vq: bigint | null;
+  vt: bigint | null;
+  rq: bigint | null;
+};
+
+function parseEvent(ev: unknown): ParsedEvent | null {
+  if (!ev || typeof ev !== "object") return null;
+  const obj = ev as Record<string, unknown>;
+  const mintRaw = pickField(obj, ["mint", "token", "address", "mint_address"]);
+  if (typeof mintRaw !== "string" || mintRaw.length === 0) return null;
+  const typeRaw = pickField(obj, ["type", "kind", "event", "event_type", "name"]);
+  const typeStr = typeof typeRaw === "string" ? typeRaw.toLowerCase() : "";
+  let kind: ParsedEvent["kind"] = "other";
+  if (typeStr.includes("create")) kind = "create";
+  else if (typeStr.includes("trade") || typeStr.includes("buy") || typeStr.includes("sell")) kind = "trade";
+  else if (typeStr.includes("complete") || typeStr.includes("migrat")) kind = "complete";
+  let isBuy: boolean | null = null;
+  const buyFlag = pickField(obj, ["is_buy", "isBuy", "buy"]);
+  if (typeof buyFlag === "boolean") {
+    isBuy = buyFlag;
+  } else {
+    const side = pickField(obj, ["side", "direction"]);
+    if (typeof side === "string") {
+      if (side.toLowerCase() === "buy") isBuy = true;
+      else if (side.toLowerCase() === "sell") isBuy = false;
+    }
+  }
+  if (kind === "other" && isBuy !== null) kind = "trade";
+  const solLamports = asBigInt(
+    pickField(obj, ["sol_amount", "solAmount", "quote_amount", "quoteAmount", "lamports", "sol", "amount_sol"]),
+  );
+  const res = readReserves(obj);
+  return { mint: mintRaw, kind, isBuy, solLamports, vq: res.vq, vt: res.vt, rq: res.rq };
+}
+
+function decideOrders(state: BotStateView, batch: BatchView): OrderOut[] {
+  const slot = state.slot;
+  const orders: OrderOut[] = [];
+  const newHighs = new Map<string, number>();
+
   const events = Array.isArray(batch.events) ? batch.events : [];
-  for (const e of events) {
-    if (!e || typeof e.mint !== "string") continue;
-    if (e.event === "CreateEvent") {
-      sample(
-        e.mint,
-        slot,
-        priceOf(toBig(e.virtual_quote_reserves), toBig(e.virtual_token_reserves)),
-        false,
-      );
-    } else if (e.event === "TradeEvent") {
-      sample(
-        e.mint,
-        slot,
-        priceOf(toBig(e.virtual_quote_reserves), toBig(e.virtual_token_reserves)),
-        true,
-      );
-    } else if (e.event === "CompleteEvent") {
-      removeTrack(e.mint);
+  for (const raw of events) {
+    const parsed = parseEvent(raw);
+    if (!parsed) continue;
+    if (parsed.kind === "complete") {
+      finished.add(parsed.mint);
+      continue;
     }
-  }
-  const marks = Array.isArray(batch.marks) ? batch.marks : [];
-  for (const m of marks) {
-    if (!m || typeof m.mint !== "string") continue;
-    sample(
-      m.mint,
-      slot,
-      priceOf(toBig(m.virtual_quote_reserves), toBig(m.virtual_token_reserves)),
-      false,
-    );
-  }
-
-  // 2. Fills: a rejected/failed buy frees the mint for another attempt.
-  const fills = Array.isArray(batch.fills) ? batch.fills : [];
-  for (const f of fills) {
-    if (!f || typeof f.mint !== "string") continue;
-    const status = String(f.status ?? "");
-    if ((status === "rejected" || status === "failed") && String(f.side ?? "") === "buy") {
-      ordered.delete(f.mint);
+    if (parsed.kind === "create") {
+      const t = trackFor(parsed.mint, slot);
+      if (parsed.vq !== null && parsed.vt !== null) {
+        const seen = observe(parsed.mint, slot, parsed.vq, parsed.vt, parsed.rq ?? 0n);
+        if (seen.isNewHigh) newHighs.set(parsed.mint, seen.price);
+      } else {
+        void t;
+      }
+      continue;
     }
-  }
-
-  // 3. Track positions: record an entry the first time a position appears,
-  // and forget entries whose positions are gone (sold or harness-closed).
-  const heldMints = new Set<string>([...state.positions.keys()]);
-  for (const mint of [...entries.keys()]) {
-    if (!heldMints.has(mint)) {
-      entries.delete(mint);
-      roundTrips += 1;
-    }
-  }
-  for (const mint of [...heldMints].sort()) {
-    if (!entries.has(mint)) {
-      const p = curvePrice(state.curves.get(mint)) || tracks.get(mint)?.lastPrice || 0;
-      if (p > 0) {
-        entries.set(mint, { mint, entryPrice: p, entrySlot: slot, peak: p });
-        traded.add(mint);
-        ordered.delete(mint);
-        removeTrack(mint);
+    if (parsed.kind === "trade") {
+      const t = trackFor(parsed.mint, slot);
+      t.lastTradeSlot = slot;
+      if (parsed.vq !== null && parsed.vt !== null) {
+        const seen = observe(parsed.mint, slot, parsed.vq, parsed.vt, parsed.rq ?? 0n);
+        if (seen.isNewHigh) newHighs.set(parsed.mint, seen.price);
+      } else {
+        t.trades += 1;
+        if (t.pulledBack && parsed.solLamports !== null && parsed.isBuy !== null) {
+          if (parsed.isBuy) {
+            t.buySol += Number(parsed.solLamports) / Number(SOL);
+            t.buyTrades += 1;
+          } else {
+            t.sellSol += Number(parsed.solLamports) / Number(SOL);
+            t.sellTrades += 1;
+          }
+        }
       }
     }
   }
 
-  // 4. Exits first: take-profit, stop-loss, trailing exit, max hold.
-  let txFee = 105000n;
-  try {
-    txFee = BigInt(state.txFeeLamports());
-  } catch {
-    txFee = 105000n;
-  }
-  for (const mint of [...heldMints].sort()) {
-    const pos = state.positions.get(mint);
-    const entry = entries.get(mint);
-    if (!pos || !entry) continue;
+  const curveMints = [...state.curves.keys()].sort();
+  for (const mint of curveMints) {
     const curve = state.curves.get(mint);
-    if (!curve || curve.complete) continue; // harness closes completed curves itself
-    const p = curvePrice(curve);
-    if (p <= 0) continue;
-    if (p > entry.peak) entry.peak = p;
-    const held = slot - entry.entrySlot;
-    let sell = false;
-    if (p >= entry.entryPrice * TAKE_PROFIT_RATIO) sell = true;
-    else if (p <= entry.entryPrice * STOP_LOSS_RATIO) sell = true;
-    else if (entry.peak >= entry.entryPrice * TRAIL_TRIGGER_RATIO && p <= entry.peak * TRAIL_DROP_RATIO) sell = true;
-    else if (held >= MAX_HOLD_SLOTS) sell = true;
-    if (sell) {
+    if (!curve || curve.complete) continue;
+    if (curve.virtual_token_reserves <= 0n || curve.virtual_quote_reserves <= 0n) continue;
+    const seen = observe(
+      mint,
+      slot,
+      curve.virtual_quote_reserves,
+      curve.virtual_token_reserves,
+      curve.real_quote_reserves,
+    );
+    if (seen.isNewHigh) newHighs.set(mint, seen.price);
+  }
+
+  const pendingBuyMints = new Set<string>();
+  const pendingSellMints = new Set<string>();
+  for (const [, p] of state.pending) {
+    if (!p || !p.order || typeof p.order.mint !== "string") continue;
+    if (p.order.side === "sell") pendingSellMints.add(p.order.mint);
+    else pendingBuyMints.add(p.order.mint);
+  }
+
+  const heldMints = [...state.positions.keys()].sort();
+  for (const mint of heldMints) {
+    const pos = state.positions.get(mint);
+    if (!pos) continue;
+    if (pendingSellMints.has(mint)) continue;
+    const curve = state.curves.get(mint);
+    const price =
+      curve && curve.virtual_token_reserves > 0n
+        ? priceOf(curve.virtual_quote_reserves, curve.virtual_token_reserves)
+        : pos.token_amount > 0n
+          ? Number(pos.cost_lamports) / Number(pos.token_amount)
+          : 0;
+    if (price <= 0) continue;
+    let entry = open.get(mint);
+    if (!entry) {
+      entry = { entryPrice: price, entrySlot: slot, peakPrice: price };
+      open.set(mint, entry);
+    }
+    if (price > entry.peakPrice) entry.peakPrice = price;
+    let exit = false;
+    if (!curve || !curve.complete) {
+      if (price <= entry.entryPrice * (1 - STOP_LOSS)) exit = true;
+      else if (price >= entry.entryPrice * (1 + TAKE_PROFIT)) exit = true;
+      else if (
+        entry.peakPrice >= entry.entryPrice * (1 + TRAIL_ARM) &&
+        price <= entry.peakPrice * (1 - TRAIL_FALL)
+      )
+        exit = true;
+      else if (slot - entry.entrySlot >= MAX_HOLD_SLOTS) exit = true;
+    }
+    if (exit) {
       orders.push({
         side: "sell",
-        client_id: state.clientId(),
         mint,
-        token_amount: toBig(pos.token_amount).toString(),
-        max_slippage_bps: SLIPPAGE_SELL_BPS,
-      });
-    }
-  }
-
-  // 5. Entries: phase-2 candidates, strongest recovery first, mint as tie-break.
-  if (readyCount > 0) {
-    const pendingBuy = new Set<string>();
-    for (const v of state.pending.values()) {
-      const o = v && v.order;
-      if (o && o.side === "buy" && typeof o.mint === "string") pendingBuy.add(o.mint);
-    }
-    let openCount = 0;
-    try {
-      openCount = state.committedPositionCount();
-    } catch {
-      openCount = state.positions.size;
-    }
-    let freeCash = 0n;
-    try {
-      freeCash = BigInt(state.freeCashLamports());
-    } catch {
-      freeCash = BigInt(state.cash);
-    }
-
-    const candidates: { mint: string; strength: number }[] = [];
-    for (const t of tracks.values()) {
-      if (t.phase !== 2) continue;
-      if (traded.has(t.mint) || ordered.has(t.mint) || pendingBuy.has(t.mint)) continue;
-      if (heldMints.has(t.mint)) continue;
-      const curve = state.curves.get(t.mint);
-      if (!curve || curve.complete) continue;
-      if (t.trades < MIN_TRADES) continue;
-      if (toBig(curve.real_quote_reserves) < SOL_LAMPORTS) continue;
-      if (slot - t.lastTradeSlot > 500) continue;
-      if (slot - t.createdSlot > MAX_CANDIDATE_AGE_SLOTS) continue;
-      if (t.lastPrice <= 0 || t.trough <= 0) continue;
-      if (t.lastPrice < t.trough * RECOVERY_RATIO) continue;
-      if (t.lastPrice >= t.trough * MAX_CHASE_RATIO) continue;
-      candidates.push({ mint: t.mint, strength: t.lastPrice / t.trough });
-    }
-    candidates.sort(
-      (a, b) => b.strength - a.strength || (a.mint < b.mint ? -1 : a.mint > b.mint ? 1 : 0),
-    );
-
-    let buys = 0;
-    for (const c of candidates) {
-      if (buys >= MAX_BUYS_PER_REPLY) break;
-      if (openCount + buys >= MAX_OPEN_POSITIONS) break;
-      const curve = state.curves.get(c.mint);
-      if (!curve) continue;
-      // Per-mint cap: 100 bps of the mint's real SOL reserve. Take the smaller
-      // of the shim's figure and our own computation, then haircut it 10%
-      // so a reserve move over the 2-slot latency cannot breach the cap.
-      let cap = 0n;
-      try {
-        cap = BigInt(state.maxBuyLamports(curve));
-      } catch {
-        cap = 0n;
-      }
-      const reserveCap = (toBig(curve.real_quote_reserves) * 100n) / 10000n;
-      if (cap <= 0n) cap = reserveCap;
-      else if (reserveCap < cap) cap = reserveCap;
-      let size = BUY_LAMPORTS;
-      const softCap = (cap * 90n) / 100n;
-      if (softCap < size) size = softCap;
-      if (size < MIN_BUY_LAMPORTS) continue;
-      if (freeCash < size + txFee + CASH_RESERVE_LAMPORTS) continue;
-      orders.push({
-        side: "buy",
+        token_amount: pos.token_amount.toString(),
+        max_slippage_bps: SLIPPAGE_BPS,
         client_id: state.clientId(),
-        mint: c.mint,
-        quote_lamports: size.toString(),
-        max_slippage_bps: SLIPPAGE_BUY_BPS,
       });
-      ordered.add(c.mint);
-      freeCash -= size + txFee;
-      buys += 1;
+      finished.add(mint);
+      open.delete(mint);
+    }
+  }
+  for (const mint of [...open.keys()]) {
+    if (!state.positions.has(mint)) {
+      finished.add(mint);
+      open.delete(mint);
     }
   }
 
-  // 6. Periodic prune of quiet candidates (keeps the scan cheap and bounded).
-  if (slot % 500 === 0) {
-    for (const mint of [...tracks.keys()]) {
-      const t = tracks.get(mint);
-      if (!t) continue;
-      if (heldMints.has(mint) || ordered.has(mint)) continue;
-      if (slot - t.lastTradeSlot > STALE_SLOTS) removeTrack(mint);
-    }
+  const committed = state.committedPositionCount();
+  const freeCash = state.freeCashLamports();
+  const txFee = state.txFeeLamports();
+  type Candidate = { mint: string; score: number };
+  const candidates: Candidate[] = [];
+  const newHighMints = [...newHighs.keys()].sort();
+  for (const mint of newHighMints) {
+    if (finished.has(mint)) continue;
+    if (state.positions.has(mint)) continue;
+    if (pendingBuyMints.has(mint) || pendingSellMints.has(mint)) continue;
+    const curve = state.curves.get(mint);
+    if (curve && curve.complete) continue;
+    const t = tracks.get(mint);
+    if (!t) continue;
+    if (t.trades < MIN_TRADES) continue;
+    if (slot - t.firstSlot > MAX_COIN_AGE_SLOTS) continue;
+    if (slot - t.lastTradeSlot > MAX_IDLE_SLOTS) continue;
+    if (t.lastRealSol < MIN_REAL_SOL_LAMPORTS) continue;
+    if (t.buyTrades <= t.sellTrades) continue;
+    if (t.buySol <= 0) continue;
+    if (t.buySol < 0.5) continue; // demand real SOL behind the breakout, not just a ratio
+    if (!(t.buySol > BUY_DOMINANCE_RATIO * t.sellSol)) continue;
+    const score = t.buySol / Math.max(t.sellSol, 0.000001);
+    candidates.push({ mint, score });
+  }
+  candidates.sort((a, b) => b.score - a.score || (a.mint < b.mint ? -1 : a.mint > b.mint ? 1 : 0));
+
+  const boughtMints = new Set<string>();
+  let buys = 0;
+  let spent = 0n;
+  for (const c of candidates) {
+    if (buys >= MAX_BUYS_PER_REPLY) break;
+    if (committed + buys >= MAX_POSITIONS) break;
+    if (orders.length >= MAX_ORDERS_PER_REPLY) break;
+    const cap = state.maxBuyLamports(c.mint);
+    const ninety = (cap * 90n) / 100n;
+    const size = ninety < BUY_LAMPORTS ? ninety : BUY_LAMPORTS;
+    if (size < MIN_BUY_LAMPORTS) continue;
+    if (freeCash - spent - size - txFee < CASH_RESERVE_LAMPORTS) continue;
+    orders.push({
+      side: "buy",
+      mint: c.mint,
+      quote_lamports: size.toString(),
+      max_slippage_bps: SLIPPAGE_BPS,
+      client_id: state.clientId(),
+    });
+    spent += size + txFee;
+    buys += 1;
+    boughtMints.add(c.mint);
+  }
+
+  for (const mint of newHighMints) {
+    if (boughtMints.has(mint)) continue;
+    if (state.positions.has(mint)) continue;
+    if (pendingBuyMints.has(mint) || pendingSellMints.has(mint)) continue;
+    const t = tracks.get(mint);
+    const price = newHighs.get(mint);
+    if (!t || price === undefined) continue;
+    t.peak = price;
+    t.pulledBack = false;
+    t.trough = 0;
+    resetRecovery(t);
   }
 
   return orders;
 }
 
-function onDone(state: any, done: any): void {
-  console.error(
-    `[done] reason=${done?.reason ?? "?"} roundTrips=${roundTrips} ` +
-      `open=${state.positions.size} cash=${state.cash.toString()} lamports`,
-  );
-}
-
-runBot({ onBatch, onDone });
+runBot({
+  onHello(state) {
+    const view = state as unknown as BotStateView;
+    helloSeed = typeof view.hello.seed === "string" ? view.hello.seed : "";
+  },
+  onBatch(state, batch) {
+    return decideOrders(state as unknown as BotStateView, batch as unknown as BatchView);
+  },
+  onDone() {},
+});
